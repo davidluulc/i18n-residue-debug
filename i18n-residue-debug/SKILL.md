@@ -1,147 +1,111 @@
 ---
 name: i18n-residue-debug
-description: Use when finding or fixing missing English translations (Chinese text residue) on ShieldAssist frontend pages in English mode. Covers the browser console scan script, three-source classification, three-layer defense architecture, smart template matching, and locale-aware builder refactor guidance.
+description: Use when finding or fixing missing English translations (Chinese text residue) on ShieldAssist frontend pages in English mode, or when English text leaks into Chinese mode. Covers the locale propagation fix (primary), the scan script for residual detection, and the fallback englishize map as a safety net.
 metadata:
-  short-description: Debug and fix Chinese text residue in English UI mode
+  short-description: Debug and fix language residue in ShieldAssist UI
 ---
 
 # i18n Residue Debug (ShieldAssist)
 
-Find and fix Chinese text that leaks into English-mode UI pages, with an emphasis
-on the action report pipeline.
+## Core principle: fix the cause, not the symptom
+
+The root cause of most language residue bugs is not missing translations --
+it is **locale leaking across the system boundary**. When the LLM receives
+a language instruction meant only for English mode while the user is in
+Chinese mode, the LLM outputs the wrong language and no amount of post-hoc
+translation can fully fix it.
+
+The fix is a narrow, surgical change: **ensure the LLM language instruction
+only fires for English locale, and is absent for Chinese locales.**
 
 ## When to use
 
-- User reports Chinese characters appearing in English mode.
-- Browser console shows `[i18n] localizeReportText: English text contains untranslated Han characters`.
-- After backend or LLM prompt changes, you need to verify pages are clean.
+- English-mode pages show Chinese text.
+- Chinese-mode pages show English text.
+- Browser console shows `[i18n]` warnings about untranslated characters.
 
-## Quick decision tree
+## The fix: locale propagation lock
 
-When a scan report item arrives, follow this path:
+### The problem (before)
 
-1. `grep` the item text in `initial_action_report_builder.go`
-   - **Found** -> Source B (backend fallback). Go to Source B below.
-   - **Not found** -> Step 2.
+The system prompt passes an "Output language: English" instruction
+unconditionally, regardless of locale:
 
-2. `grep` in `apps/frontend/src/*.tsx`
-   - **Found** -> Source A (frontend hardcoded). Go to Source A below.
-   - **Not found** -> Source C (LLM-generated). Go to Source C below.
+```go
+// BUG: fires for ALL locales
+systemPrompt += "\nOutput language: English\n"
+```
 
-## Step 1: Collect all residual Chinese text
+When this leaks into zh-HK or zh-CN mode, the LLM outputs English.
+Chinese users see English report text. No translation layer can compensate.
 
-Give the user `scripts/scan-chinese-residue.js`. They run it in the browser console
-(DevTools F12) on the affected page in English mode, then paste the output back.
+### The fix
 
-Run on both the processing/loading page and the final report page.
+Make the language instruction locale-aware. In `runtime.go`, wrap the
+output-language directive so it only activates for English locale:
 
-## Step 2: Fix by source
+```go
+if locale == "en" {
+    sb.WriteString("\nOutput language: English\n")
+}
+```
 
-### Source A: Frontend hardcoded UI text
+That's it. This single change is the primary fix. It prevents the LLM from
+ever receiving an English-language directive in Chinese mode, and vice versa.
 
-Short labels, button text, brand names, section headers that appear literally
-in `.tsx` files.
+### Verifying the fix
 
-1. Search: `grep -rn '<text>' apps/frontend/src/ --include='*.tsx' --include='*.ts'`
-2. If already in `REPORT_PRODUCT_EN_TEXT` dictionary: wrap with `t()` or
-   `translateReportText(value, appLanguage)`.
-3. If not in dictionary: add a zh->en pair, then wrap the rendering.
-4. Also check `apps/frontend/src/i18n/messages/en/*.ts` for English-locale
-   values that accidentally contain Chinese (e.g. `brandName: "Chinese text"`).
+After applying the change:
 
-See `references/frontend-fixes.md` for common patterns and exact code.
+1. Start the backend and frontend.
+2. Switch to English mode, generate an action report -- should be English.
+3. Switch to zh-HK mode, generate an action report -- should be Chinese.
+4. Switch to zh-CN mode, generate an action report -- should be simplified Chinese.
+5. Run `scripts/scan-chinese-residue.js` in English mode -- should be 0 items.
 
-### Source B: Backend fallback hardcoded text
+## The safety net: fallback englishize map (for LLM-unavailable paths)
 
-Longer sentences about recovery, evidence, actions, legal positioning.
-The string exists verbatim in `initial_action_report_builder.go`.
+When the LLM is unreachable, the backend uses a rule-based builder
+(`initial_action_report_builder.go`) that contains over 400 hardcoded
+Chinese string literals. These need English translations for the
+English-locale fallback path.
 
-Fix:
-1. Confirm the string is in the builder.
-2. Add a `"<Chinese>": "<English>",` entry to `initialActionReportEnMap`
-   in `initial_action_report_i18n.go`.
-3. If the string contains `%s`/`%d` (an `fmt.Sprintf` template),
-   see Source B-Template below.
+This is a **secondary measure**, needed only because the builder was not
+written locale-aware. The primary fix above handles the LLM path.
 
-See `references/backend-implementation.md` for the full file templates.
+See `references/fallback-englishize.md` for the implementation template.
 
-### Source B-Template: Sprintf-filled strings
+## Scan script
 
-When the runtime text shows filled values (e.g. "Most recent payment time:
-within 24 hours (+40)") but the map key is a template ("Most recent payment
-time: %s (+%d)"), the smart lookup in `initialActionReportEnLookupSmart`
-handles it via regex. Make sure both the Chinese template and the fill-in
-values (e.g. "within 24 hours", "USDT / cryptocurrency") have map entries.
+`scripts/scan-chinese-residue.js` scans the current page for Han characters
+(`\u4e00-\u9fff`) in text nodes, placeholders, aria-labels, titles, and alt
+attributes.
 
-The smart template mechanism is documented in `references/backend-implementation.md`.
+Usage:
+1. Open the page in English mode.
+2. F12 -> Console, paste the script, press Enter.
+3. Copy the output under `--- copy below ---`.
 
-### Source C: LLM-generated text
-
-The string does not exist in the builder or any frontend file. The LLM
-generated it freely.
-
-Fix:
-1. The rewrite guard (`selectInitialActionReportLocaleResponse`) should
-   detect Han characters and trigger an automatic rewrite. If it still
-   leaks, add the string to `initialActionReportEnMap` as a last-resort
-   patch.
-2. Consider: is the LLM system prompt producing this systematically?
-   A prompt fix may be more effective than patching the map.
-
-## Three-layer defense architecture
-
-| Layer | Where | What it catches |
-|-------|-------|----------------|
-| 1. Backend englishize | `initial_action_report_i18n.go` | All fallback + LLM output Chinese matching the map (exact + smart template) |
-| 2. LLM rewrite guard | `initial_action_report_locale.go` | LLM output with Han chars -> one rewrite attempt |
-| 3. Frontend dictionary | `reportProductFlow.ts` | Catalog keys, option labels, group labels via `t()` |
-
-## Step 3: Verify the fix
-
-1. Backend: `go vet ./apps/gateway/internal/logic/intake/... && go test ./apps/gateway/internal/logic/intake/...`
-2. Frontend: `cd apps/frontend && npx tsc --noEmit`
-3. `TestInitialActionReportFallbackStringsAreEnglishMapped` will fail if any
-   new Chinese string is added to the builder without a map entry.
-4. Have the user re-run the scan script -- expect 0 items.
-
-## Limitations
-
-1. **LLM free-text is unpredictable**: the englishize map only covers strings
-   explicitly added. The rewrite guard can fail. The map grows reactively.
-2. **Smart template matching is heuristic**: regex `(.+?)` non-greedy groups
-   can mis-parse if the template delimiter appears in a filled value.
-3. **User-provided values stay in original language**: names, accounts,
-   descriptions entered in Chinese are not translated by design.
-4. **Scan script only checks the current DOM**: modals, hover tooltips,
-   lazy-loaded tabs need the user to interact first.
-5. **Coverage is fragmentary**: this skill covers `initial_action_report`.
-   Other pages (case screening, onboarding chat, supplement flow, dashboard)
-   have separate i18n pipelines.
-
-## Path to a permanent fix
-
-The only way to eliminate the reactive patching pattern is to **never
-generate Chinese when the locale is English**. The builder should branch
-on locale at each string literal site, producing English directly.
-
-This is a 416-string refactor across 90+ functions. It is deterministic
-and complete by construction. The AST test ensures no string is missed.
-See `references/backend-implementation.md` for the target pattern.
+Run on both the processing page and the final report page.
 
 ## Reference files
 
-| File | Content |
+| File | Purpose |
 |------|---------|
-| `scripts/scan-chinese-residue.js` | Browser console scan script |
-| `references/backend-implementation.md` | Full Go code: englishize map, smart lookup, rewrite guard, builder wiring, AST test |
+| `scripts/scan-chinese-residue.js` | Browser console scan for residual Chinese |
+| `references/fallback-englishize.md` | Complete Go code for the fallback englishize safety net (map + smart template matching + wiring) |
 | `references/frontend-fixes.md` | Common frontend i18n fix patterns |
 
-## When this skill helps vs when it doesn't
+## When this approach works vs when it doesn't
 
-**Helps most:** post-release Chinese residue on the action report page in
-English mode. The scan + classify + layer pipeline covers ~95% of cases.
+**Primary fix (locale propagation lock):** solves the vast majority of
+language residue. LLM outputs the correct language from the start. No
+post-hoc translation, no rewrite round-trips, no 416-entry map needed
+for the LLM path.
 
-**Not enough:** pre-release i18n design, non-report pages, or when the LLM
-is systematically outputting Chinese despite locale instructions. In those
-cases fix the root cause (system prompt, locale propagation) rather than
-patching the map.
+**Fallback englishize map:** only needed when the LLM is unavailable.
+Covers the rule-based builder's hardcoded Chinese strings.
+
+**Still fragile:** frontend hardcoded Chinese labels that are rendered
+without a `t()` / `translateReportText` wrapper. These need to be fixed
+individually (see `references/frontend-fixes.md`).
